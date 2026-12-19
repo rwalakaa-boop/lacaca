@@ -812,6 +812,9 @@ local Defaults = {
 	KeybindList = true,
 	Notifications = true,
 	Settings = true,
+	Intro = true,
+	IntroDuration = 2.4,
+	IntroText = nil, -- line under the name, FooterLeft when empty
 }
 
 -- saved files from the first version of the library use other colours and sizes
@@ -935,7 +938,11 @@ function Library.new(Config)
 	task.defer(function()
 		if not self.Destroyed then
 			self:_LoadSettings()
-			self:Show()
+			if Config.Intro then
+				self:_PlayIntro()
+			else
+				self:Show()
+			end
 		end
 	end)
 	return self
@@ -2006,8 +2013,8 @@ function Library:_Reveal(Instant)
 	end)
 end
 
-function Library:Show()
-	if self.Destroyed or self.Visible then
+function Library:Show(Instant)
+	if self.Destroyed or self.Visible or self.InIntro then
 		return
 	end
 	self.Visible = true
@@ -2015,7 +2022,7 @@ function Library:Show()
 		self:SelectTab("__Settings", true)
 	end
 	self.Window.Visible = true
-	self:_Reveal(false)
+	self:_Reveal(Instant == true)
 	self:_UpdateBlur()
 end
 
@@ -5409,10 +5416,13 @@ function Library:SetWeather(Kind, Color)
 	if Color ~= nil then
 		self.Settings.WeatherColor = typeof(Color) == "Color3" and Color or nil
 	end
-	if Kind == "Off" then
-		return
+	-- the intro has its own stars and puts this back when it ends
+	if Kind ~= "Off" and not self.InIntro then
+		self:_FillWeather(Kind)
 	end
-	self.WeatherDrawn = Kind
+end
+
+function Library:_FillWeather(Kind)
 	self.WeatherTint = nil
 	local Screen, Index = Viewport(), 0
 	for _, Group in ipairs(WeatherKinds[Kind]) do
@@ -5444,7 +5454,7 @@ function Library:SetWeatherColor(Color)
 end
 
 function Library:_StepWeather(Delta)
-	local Active = self.Visible and WeatherKinds[self.Settings.Weather] ~= nil
+	local Active = self.InIntro or (self.Visible and WeatherKinds[self.Settings.Weather] ~= nil)
 	local Target = Active and 1 or 0
 	local Alpha = self.WeatherAlpha
 	if Alpha == Target then
@@ -5464,7 +5474,7 @@ function Library:_StepWeather(Delta)
 	end
 	self.WeatherLayer.Visible = true
 	local Screen, Clock = Viewport(), os.clock()
-	local Color = self.Settings.WeatherColor or self.Theme.Font
+	local Color = self.InIntro and Grey(240) or self.Settings.WeatherColor or self.Theme.Font
 	local Recolor = Color ~= self.WeatherTint
 	self.WeatherTint = Color
 	for Index = 1, self.WeatherCount do
@@ -5511,6 +5521,240 @@ function Library:_StepWeather(Delta)
 		end
 		Object.BackgroundTransparency = 1 - (1 - Particle.Fade) * Alpha * Strength
 	end
+end
+
+function Library:_Sparks(Parent, Centre, Pace)
+	for Index = 1, 10 do
+		local Side = Index <= 5 and -1 or 1
+		local Spark = Line({
+			Name = "Spark",
+			Parent = Parent,
+			Position = UDim2.fromOffset(Centre.X + Side * math.random(14, 34), Centre.Y - math.random(6, 24)),
+			Size = UDim2.fromOffset(2, 2),
+			BackgroundColor3 = self.Theme.Accent,
+			ZIndex = 3,
+		})
+		Tween(Spark, TweenInfo.new(0.5 * Pace, Enum.EasingStyle.Quad), {
+			Position = UDim2.fromOffset(Centre.X + Side * math.random(44, 84), Centre.Y + math.random(-34, 26)),
+			BackgroundTransparency = 1,
+		})
+	end
+end
+
+-- The umbrella drops in, opens, and the box around it grows into the window.
+-- A click skips it. The stars are the "Shooting stars" weather, drawn above the backdrop.
+function Library:_PlayIntro()
+	local Theme, Screen = self.Theme, Viewport()
+	local Pace = math.max(tonumber(self.Config.IntroDuration) or Defaults.IntroDuration, 0.6) / 2.4
+	local Centre = Vector2.new(math.floor(Screen.X / 2), math.floor(Screen.Y / 2) - 30)
+	local Skipped = false
+	self.InIntro = true
+
+	local TopLeft, BottomRight = GuiService:GetGuiInset()
+	local Backdrop = Button({
+		Name = "Intro",
+		Parent = self.Gui,
+		Position = UDim2.fromOffset(-TopLeft.X, -TopLeft.Y),
+		Size = UDim2.new(1, TopLeft.X + BottomRight.X, 1, TopLeft.Y + BottomRight.Y),
+		BackgroundColor3 = Grey(6),
+		BorderSizePixel = 0,
+		ZIndex = 25,
+	})
+	Backdrop.Activated:Connect(function()
+		Skipped = true
+	end)
+	local Layer = Create("Frame", { Name = "IntroLogo", Parent = self.Gui, Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ZIndex = 27 })
+
+	local function Rest(Seconds)
+		local Finish = os.clock() + Seconds * Pace
+		while os.clock() < Finish and not Skipped and not self.Destroyed do
+			task.wait()
+		end
+	end
+	local function Play(Object, Seconds, Goals, Style, Direction, Delay)
+		if not Skipped then
+			Tween(Object, TweenInfo.new(Seconds * Pace, Style or Enum.EasingStyle.Quad, Direction or Enum.EasingDirection.Out, 0, false, (Delay or 0) * Pace), Goals)
+		end
+	end
+
+	self.WeatherLayer.ZIndex = 26
+	self:_FillWeather("Shooting stars")
+	Play(Backdrop, 0.3, { BackgroundTransparency = 0.08 })
+
+	local Box = Create("Frame", {
+		Name = "Box",
+		Parent = Layer,
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromOffset(Screen.X / 2, Screen.Y / 2),
+		Size = UDim2.fromOffset(40, 40),
+		BackgroundColor3 = Theme.Background,
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		ZIndex = 2,
+	})
+	local Edge = Stroke(Theme.Outline)
+	Edge.Transparency = 1
+	Edge.Parent = Box
+	local Marks = {}
+	for X = 0, 1 do
+		for Y = 0, 1 do
+			for _, Size in ipairs({ UDim2.fromOffset(18, 2), UDim2.fromOffset(2, 18) }) do
+				Marks[#Marks + 1] = Line({
+					Name = "Corner",
+					Parent = Box,
+					AnchorPoint = Vector2.new(X, Y),
+					Position = UDim2.fromScale(X, Y),
+					Size = Size,
+					BackgroundColor3 = Theme.Accent,
+					BackgroundTransparency = 1,
+				})
+			end
+		end
+	end
+
+	-- squeezed flat it looks like a closed umbrella
+	local Logo = Image({
+		Name = "Logo",
+		Parent = Layer,
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromOffset(Centre.X, Centre.Y - 150),
+		Size = UDim2.fromOffset(11, 96),
+		Image = Assets.Logo,
+		ImageColor3 = Theme.Accent,
+		ImageTransparency = 1,
+		ScaleType = Enum.ScaleType.Stretch,
+		ZIndex = 4,
+	})
+	Gradient(Logo)
+
+	local Title = Create("Frame", {
+		Name = "Title",
+		Parent = Layer,
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromOffset(Centre.X, Centre.Y + 62),
+		Size = UDim2.fromOffset(0, 34),
+		AutomaticSize = Enum.AutomaticSize.X,
+		BackgroundTransparency = 1,
+		ZIndex = 4,
+	}, { List(Enum.FillDirection.Horizontal, 0) })
+	local TitleScale = Create("UIScale", { Parent = Title })
+	local Name = self.Config.Title:gsub("<[^>]+>", "")
+	local Letters = {}
+	for First, Last in utf8.graphemes(Name) do
+		local Slot = Create("Frame", {
+			Name = "Slot",
+			Parent = Title,
+			LayoutOrder = First,
+			Size = UDim2.fromScale(0, 1),
+			AutomaticSize = Enum.AutomaticSize.X,
+			BackgroundTransparency = 1,
+			ClipsDescendants = true,
+		})
+		Letters[#Letters + 1] = Text({
+			Name = "Letter",
+			Parent = Slot,
+			Position = UDim2.fromScale(0, 1),
+			Size = UDim2.fromScale(0, 1),
+			AutomaticSize = Enum.AutomaticSize.X,
+			Text = Name:sub(First, Last),
+			TextColor3 = Grey(255),
+			TextSize = 26,
+			FontFace = Fonts.Bold,
+		})
+	end
+
+	local Note = Text({
+		Name = "Note",
+		Parent = Layer,
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromOffset(Centre.X, Centre.Y + 89),
+		Size = UDim2.fromOffset(300, 16),
+		Text = self.Config.IntroText or self.Config.FooterLeft,
+		TextColor3 = Grey(140),
+		TextTransparency = 1,
+		TextXAlignment = Enum.TextXAlignment.Center,
+		RichText = true,
+		ZIndex = 4,
+	})
+
+	Rest(0.25)
+	Play(Logo, 0.35, { Position = UDim2.fromOffset(Centre.X, Centre.Y), ImageTransparency = 0 }, nil, Enum.EasingDirection.In)
+	Rest(0.4)
+	Play(Logo, 0.4, { Size = UDim2.fromOffset(96, 96) }, Enum.EasingStyle.Back)
+	Play(Box, 0.5, { Size = UDim2.fromOffset(240, 200) }, Enum.EasingStyle.Quint)
+	for _, Mark in ipairs(Marks) do
+		Play(Mark, 0.3, { BackgroundTransparency = 0 })
+	end
+	if not Skipped then
+		self:_Sparks(Layer, Centre, Pace)
+	end
+	Rest(0.2)
+	for Index, Letter in ipairs(Letters) do
+		Play(Letter, 0.4, { Position = UDim2.new() }, Enum.EasingStyle.Quint, nil, Index * 0.03)
+	end
+	Rest(0.4)
+	Play(Note, 0.3, { TextTransparency = 0 })
+	Rest(0.75)
+	if self.Destroyed then
+		return
+	end
+
+	-- grow into the window. the logo and name land exactly where the top bar has them
+	local Scale, Window = self.WindowScale.Scale, self.Window
+	local Size = Vector2.new(Window.Size.X.Offset, Window.Size.Y.Offset) * Scale
+	local Place = Window.Position
+	Screen = self.Gui.AbsoluteSize
+	local Middle = Vector2.new(Screen.X * Place.X.Scale + Place.X.Offset, Screen.Y * Place.Y.Scale + Place.Y.Offset)
+	local Corner = Middle - Size / 2
+	local Width = Title.AbsoluteSize.X / TitleScale.Scale
+	local Grow = TweenInfo.new(0.4 * (Skipped and math.min(Pace, 0.6) or Pace), Enum.EasingStyle.Quint, Enum.EasingDirection.InOut)
+	local Short = TweenInfo.new(0.1)
+
+	for _, Letter in ipairs(Letters) do
+		Tween(Letter, Short, { Position = UDim2.new(), TextColor3 = Emphasis(Theme) })
+	end
+	for _, Mark in ipairs(Marks) do
+		Tween(Mark, Short, { BackgroundTransparency = 0 })
+	end
+	Tween(Note, Short, { TextTransparency = 1 })
+	Tween(Edge, Grow, { Transparency = 0 })
+	Tween(Box, Grow, {
+		Position = UDim2.fromOffset(Middle.X, Middle.Y),
+		Size = UDim2.fromOffset(Size.X, Size.Y),
+		BackgroundTransparency = 0,
+	})
+	Tween(Logo, Grow, {
+		Position = UDim2.fromOffset(Corner.X + 21 * Scale, Corner.Y + 20 * Scale),
+		Size = UDim2.fromOffset(18 * Scale, 18 * Scale),
+		ImageTransparency = 0,
+	})
+	Tween(TitleScale, Grow, { Scale = Scale / 2 })
+	Tween(Title, Grow, { Position = UDim2.fromOffset(Corner.X + (38 + Width / 4) * Scale, Corner.Y + 20 * Scale) })
+	task.wait(Grow.Time + 0.03)
+	if self.Destroyed then
+		return
+	end
+
+	-- the real window is underneath now, fade the copy away
+	self.InIntro = false
+	self:Show(true)
+	self.WeatherLayer.ZIndex = 0
+	if self.Settings.Weather ~= "Shooting stars" then
+		self:SetWeather(self.Settings.Weather)
+	end
+	Logo.Visible, Title.Visible = false, false
+	Backdrop.Active, Backdrop.Interactable = false, false
+	local Fade = TweenInfo.new(0.25)
+	Tween(Backdrop, Fade, { BackgroundTransparency = 1 })
+	Tween(Box, Fade, { BackgroundTransparency = 1 })
+	Tween(Edge, Fade, { Transparency = 1 })
+	for _, Mark in ipairs(Marks) do
+		Tween(Mark, Fade, { BackgroundTransparency = 1 })
+	end
+	task.delay(0.3, function()
+		Backdrop:Destroy()
+		Layer:Destroy()
+	end)
 end
 
 function Library:_RunPainters()
