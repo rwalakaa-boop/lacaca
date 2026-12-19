@@ -6556,11 +6556,13 @@ function Library:_BuildThemePage(Page)
 		end },
 	})
 
-	local Preview = Page:AddSection({ Title = "Preview", Side = "Right" })
-	Preview:AddToggle({ Name = "This is a toggle", Default = true, Flag = false })
-	Preview:AddToggle({ Name = "This toggle is off", Flag = false })
-	Preview:AddSlider({ Name = "This is a slider", Default = 60, Suffix = "%", Flag = false })
-	Preview:AddButton({ Name = "This is a button" })
+	if self.Config.ThemePreview ~= false then
+		local Preview = Page:AddSection({ Title = "Preview", Side = "Right" })
+		Preview:AddToggle({ Name = "This is a toggle", Default = true, Flag = false })
+		Preview:AddToggle({ Name = "This toggle is off", Flag = false })
+		Preview:AddSlider({ Name = "This is a slider", Default = 60, Suffix = "%", Flag = false })
+		Preview:AddButton({ Name = "This is a button" })
+	end
 
 	self.OnThemeChanged = function()
 		for Slot, Picker in next, Pickers do
