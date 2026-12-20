@@ -7,6 +7,8 @@ local TextService = game:GetService("TextService")
 local Lighting = game:GetService("Lighting")
 local SoundService = game:GetService("SoundService")
 local GuiService = game:GetService("GuiService")
+local TeleportService = game:GetService("TeleportService")
+local ContentProvider = game:GetService("ContentProvider")
 
 local LocalPlayer = Players.LocalPlayer
 
@@ -817,6 +819,9 @@ local Defaults = {
 	IntroText = nil, -- line under the name, FooterLeft when empty
 }
 
+-- full body character that stands next to the menu until somebody picks another picture
+local DefaultPicture = "16289982208"
+
 -- saved files from the first version of the library use other colours and sizes
 local SaveVersion = 2
 
@@ -880,9 +885,13 @@ function Library.new(Config)
 		ListKeys = true,
 		ListActiveOnly = false,
 		ListHideEmpty = true,
+		Backdrop = Config.Backdrop or "Stars",
+		MusicLine = true,
+		ServerList = false,
+		ServerHideFull = false,
 		Skipped = {},
 	}
-	self.Style = { Lines = true, Strength = 5, Transparency = 0 }
+	self.Style = { Lines = true, Strength = 5, Transparency = 0, PictureOn = true, Picture = DefaultPicture, PictureFit = "Outside right", PictureStrength = 100, PictureSize = 100, PictureShift = 0 }
 
 	SetFontFamily(FontFamilies.Montserrat)
 
@@ -921,6 +930,9 @@ function Library.new(Config)
 
 	self:_BuildWeather()
 	self:_BuildWindow()
+	self:_BuildPicture()
+	self:_BuildBackdrop()
+	self:_BuildMusicLine()
 	self:_BuildTooltip()
 	self:_BuildNotifications()
 	self:_BuildWatermark()
@@ -1250,7 +1262,7 @@ function Library:_BuildWindow()
 	PagesStroke.Parent = Pages
 	self:_Painter(function()
 		Pages.BackgroundColor3 = Lift(self.Theme.Background, -4)
-		Pages.BackgroundTransparency = self.Style.Transparency / 100
+		Pages.BackgroundTransparency = self:_Glass(0.9)
 		PagesStroke.Color = self.Theme.Divider
 	end)
 	self:_Hatch(Pages)
@@ -1984,6 +1996,7 @@ function Library:_Reveal(Instant)
 	local Style = self.Anim.Style
 	self.RevealToken = {}
 	local Token = self.RevealToken
+	self:_SlidePicture(true)
 	if Instant or not self.Anim.Enabled then
 		self:_Flatten(Canvas, false)
 		Canvas.GroupTransparency = 0
@@ -2040,6 +2053,7 @@ function Library:Hide()
 		self.Window.Visible = false
 		return
 	end
+	self:_SlidePicture(false)
 	self:_Flatten(self.Canvas, false)
 	local Style = self.Anim.Style
 	local Info = self:_Info(1, nil, "In")
@@ -2229,9 +2243,10 @@ function Library:_Panel(Parent, Title, Order)
 	self:_Painter(function()
 		local Theme = self.Theme
 		Frame.BackgroundColor3 = Theme.Main
-		Frame.BackgroundTransparency = self.Style.Transparency / 100
+		Frame.BackgroundTransparency = self:_Glass(0.42)
 		Border.Color = Lift(Theme.Outline, -10)
 		Header.BackgroundColor3 = Lift(Theme.Main, 9)
+		Header.BackgroundTransparency = (self.Scene or self.PictureInside) and 0.3 or 0
 	end)
 	return Frame, Header, Edge, Label
 end
@@ -4620,6 +4635,476 @@ function Library:SetKeybindList(Visible)
 	self:_Sync()
 end
 
+-- every public server of the game, your own first and friends right after
+local ServerWidth = 300
+local ServerRow = 36
+local ServerRows = 6
+local ServerPages = 3
+local ServerFaces = 5
+local ServerFriends = 3
+local ServerSorts = {
+	["Best ping"] = { Key = "Ping" },
+	Fullest = { Key = "Playing", Descending = true },
+	Emptiest = { Key = "Playing" },
+}
+
+local function IsFull(Server)
+	return Server.Max > 0 and Server.Playing >= Server.Max
+end
+
+-- small avatar that shows who it is on hover
+function Library:_Face(Parent)
+	local Frame = Create("ImageLabel", { Name = "Avatar", Parent = Parent, AnchorPoint = Vector2.new(1, 0.5), Size = UDim2.fromOffset(20, 20), BorderSizePixel = 0, Visible = false })
+	local Border = Stroke()
+	Border.Parent = Frame
+	self:_Skin(Frame, { BackgroundColor3 = "Inline" })
+	self:_Skin(Border, { Color = "Outline" })
+	local Face = { Frame = Frame, Tip = {} }
+	self:_Tooltip(Frame, Face.Tip)
+
+	function Face:Set(Person, Right)
+		Frame.Visible = Person ~= nil
+		if not Person then
+			return
+		end
+		Frame.Position = UDim2.new(1, -Right, 0.5, 0)
+		if self.Id ~= Person.Id then
+			self.Id = Person.Id
+			self.Tip.Title = Person.DisplayName
+			self.Tip.Text = "@" .. Person.Name
+			Frame.Image = ("rbxthumb://type=AvatarHeadShot&id=%d&w=48&h=48"):format(Person.Id)
+		end
+	end
+	return Face
+end
+
+function Library:_BuildServerList()
+	local Card = self:_Card(self.Gui, ServerWidth, "Servers", 5, "Top")
+	Card.Root.Position = UDim2.new(1, -ServerWidth - 20, 0, 60)
+	Card.Root.Visible = false
+
+	local Header = Create("Frame", { Name = "Header", Parent = Card.Surface, Position = UDim2.fromOffset(0, 2), Size = UDim2.new(1, 0, 0, 22), BorderSizePixel = 0 })
+	local Title = Text({ Name = "Title", Parent = Header, Position = UDim2.fromOffset(10, 0), Size = UDim2.new(0.5, -10, 1, 0), Text = "Servers", FontFace = Fonts.Bold })
+	local Status = Text({ Name = "Status", Parent = Header, Position = UDim2.fromScale(0.4, 0), Size = UDim2.new(0.6, -10, 1, 0), TextSize = 10, TextXAlignment = Enum.TextXAlignment.Right })
+	self:_Skin(Header, { BackgroundColor3 = function(Theme)
+		return Lift(Theme.Background, 10)
+	end })
+	self:_Skin(Title, { TextColor3 = "Font" })
+	self:_Skin(Status, { TextColor3 = Muted })
+
+	local List = {
+		Card = Card,
+		Status = Status,
+		Servers = {},
+		Friends = {},
+		Shown = {},
+		Rows = {},
+		Buttons = {},
+		Sort = ServerSorts["Best ping"],
+	}
+	self.ServerCard = List
+
+	Container._Segmented({ Library = self }, Card.Surface, {
+		Name = "Sort",
+		Position = UDim2.fromOffset(10, 33),
+		Size = UDim2.new(1, -20, 0, 20),
+	}, { "Best ping", "Fullest", "Emptiest" }, "Best ping", function(Value)
+		List.Sort = ServerSorts[Value]
+		List.Holder.CanvasPosition = Vector2.zero
+		self:_RefreshServers()
+		-- big games only send part of the list, so the emptiest ones need their own request
+		if List.HasMore then
+			self:_LoadServers()
+		end
+	end)
+
+	List.Holder = Create("ScrollingFrame", {
+		Name = "Rows",
+		Parent = Card.Surface,
+		Position = UDim2.fromOffset(0, 60),
+		Size = UDim2.new(1, 0, 1, -100),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		ScrollBarThickness = 2,
+		CanvasSize = UDim2.new(),
+		ScrollingDirection = Enum.ScrollingDirection.Y,
+	})
+	self:_Skin(List.Holder, { ScrollBarImageColor3 = function(Theme)
+		return Lift(Theme.Outline, 36)
+	end })
+	List.Holder:GetPropertyChangedSignal("CanvasPosition"):Connect(function()
+		self:_PaintServers()
+	end)
+
+	for Index, Name in ipairs({ "Quick join", "Rejoin" }) do
+		local Item = self:_Button(Card.Surface, {
+			AnchorPoint = Vector2.new(Index - 1, 1),
+			Position = UDim2.new(Index - 1, Index == 1 and 10 or -10, 1, -10),
+			Size = UDim2.new(0.5, -14, 0, 22),
+		}, Name, "Quiet")
+		List.Buttons[Name] = Item
+		Item.Frame.Activated:Connect(function()
+			self:_Click()
+			if self:_ArmServer(Name) then
+				self:_JoinServer(Name == "Rejoin" and game.JobId or self:_PickServer())
+			end
+		end)
+	end
+
+	self:_MakeMovable(Card.Root, Header)
+	self:_Painter(function()
+		self:_RefreshServers()
+	end)
+	self:_Connect(Players.PlayerAdded, function()
+		self:_PaintServers()
+	end)
+	self:_Connect(Players.PlayerRemoving, function()
+		task.defer(self._PaintServers, self)
+	end)
+	self:_Connect(TeleportService.TeleportInitFailed, function(Player, _, Message)
+		if Player == LocalPlayer and List.Joining then
+			List.Joining = false
+			self:Notify({ Title = "Could not join", Text = Message ~= "" and Message or "That server is not available.", Icon = "Warning" })
+		end
+	end)
+end
+
+-- joining leaves the game, so it takes a second click
+function Library:_ArmServer(Key)
+	local List = self.ServerCard
+	if List.Armed == Key then
+		List.Armed = nil
+		self:_PaintServers()
+		return true
+	end
+	local Token = {}
+	List.Armed, List.ArmToken = Key, Token
+	self:_PaintServers()
+	task.delay(2.5, function()
+		if List.ArmToken == Token and not self.Destroyed then
+			List.Armed = nil
+			self:_PaintServers()
+		end
+	end)
+	return false
+end
+
+-- first server in the current order that has room
+function Library:_PickServer()
+	for _, Server in ipairs(self.ServerCard.Shown) do
+		if not Server.Own and not IsFull(Server) then
+			return Server.Id
+		end
+	end
+	return nil
+end
+
+function Library:_JoinServer(Id)
+	if not Id or Id == "" then
+		self:Notify({ Title = "Servers", Text = "There is no server to join.", Icon = "Warning" })
+		return
+	end
+	self.ServerCard.Joining = true
+	self:Notify({ Title = "Joining server", Text = "Teleporting you now.", Icon = "Teleport" })
+	local Ok = pcall(TeleportService.TeleportToPlaceInstance, TeleportService, game.PlaceId, Id, LocalPlayer)
+	if not Ok then
+		self.ServerCard.Joining = false
+		self:Notify({ Title = "Could not join", Text = "Roblox refused the teleport.", Icon = "Warning" })
+	end
+end
+
+function Library:_FetchServers(Order, Cursor)
+	local Url = ("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=%s&limit=100&excludeFullGames=false"):format(game.PlaceId, Order)
+	if Cursor then
+		Url = Url .. "&cursor=" .. HttpService:UrlEncode(Cursor)
+	end
+	local Ok, Page = pcall(function()
+		return HttpService:JSONDecode(game:HttpGet(Url))
+	end)
+	return Ok and type(Page) == "table" and type(Page.data) == "table" and Page or nil
+end
+
+-- friends playing this game, grouped by the server they are in
+function Library:_FetchFriends()
+	local Ok, Online = pcall(function()
+		return LocalPlayer:GetFriendsOnline(200)
+	end)
+	if not Ok or type(Online) ~= "table" then
+		return nil
+	end
+	local Friends = {}
+	for _, Friend in ipairs(Online) do
+		local Id = Friend.GameId
+		if Friend.PlaceId == game.PlaceId and type(Id) == "string" and Id ~= "" and Id ~= game.JobId then
+			Friends[Id] = Friends[Id] or {}
+			table.insert(Friends[Id], { Id = Friend.VisitorId, Name = Friend.UserName, DisplayName = Friend.DisplayName or Friend.UserName })
+		end
+	end
+	return Friends
+end
+
+-- loads now, then again every 30 seconds for as long as the panel is open
+function Library:_LoadServers()
+	local List = self.ServerCard
+	local Token = {}
+	List.LoadToken = Token
+	local function Stopped()
+		return self.Destroyed or List.LoadToken ~= Token
+	end
+
+	task.spawn(function()
+		while not Stopped() do
+			local Order = List.Sort == ServerSorts.Emptiest and "Asc" or "Desc"
+			local Servers, Seen, Cursor = {}, {}, nil
+			List.Loading = true
+			self:_RefreshServers()
+			local Friends = self:_FetchFriends()
+			if Stopped() then
+				return
+			end
+			List.Friends = Friends or List.Friends
+			for Page = 1, ServerPages do
+				local Data = self:_FetchServers(Order, Cursor)
+				if Stopped() then
+					return
+				end
+				if not Data then
+					List.Failed = Page == 1
+					break
+				end
+				List.Failed = false
+				for _, Server in ipairs(Data.data) do
+					if type(Server.id) == "string" and not Seen[Server.id] then
+						Seen[Server.id] = true
+						Servers[#Servers + 1] = {
+							Id = Server.id,
+							Playing = tonumber(Server.playing) or 0,
+							Max = tonumber(Server.maxPlayers) or 0,
+							Fps = tonumber(Server.fps),
+							Ping = tonumber(Server.ping),
+						}
+					end
+				end
+				Cursor = type(Data.nextPageCursor) == "string" and Data.nextPageCursor or nil
+				if not Cursor or Page == ServerPages then
+					break
+				end
+				task.wait(0.5)
+				if Stopped() then
+					return
+				end
+			end
+			List.Loading = false
+			-- a failed request keeps the last list on screen
+			if not List.Failed then
+				List.Servers = Servers
+				List.HasMore = Cursor ~= nil
+			end
+			self:_RefreshServers()
+			task.wait(30)
+		end
+	end)
+end
+
+-- sorts the list and sizes the panel
+function Library:_RefreshServers()
+	local List = self.ServerCard
+	if not List or self.Destroyed then
+		return
+	end
+	local Key, Descending = List.Sort.Key, List.Sort.Descending
+	local Friends = List.Friends
+	local Shown, Known, Own = {}, {}, nil
+	for _, Server in ipairs(List.Servers) do
+		Known[Server.Id] = true
+		if Server.Id == game.JobId then
+			Own = Server
+		elseif not IsFull(Server) or not self.Settings.ServerHideFull then
+			Shown[#Shown + 1] = Server
+		end
+	end
+	-- a friend can be in a server that did not make it into the list
+	for Id in next, Friends do
+		if not Known[Id] then
+			Shown[#Shown + 1] = { Id = Id, Playing = 0, Max = 0 }
+		end
+	end
+	-- friends come first and full servers last, whatever the order
+	table.sort(Shown, function(A, B)
+		local FriendsA, FriendsB = Friends[A.Id] ~= nil, Friends[B.Id] ~= nil
+		if FriendsA ~= FriendsB then
+			return FriendsA
+		end
+		local FullA, FullB = IsFull(A), IsFull(B)
+		if FullA ~= FullB then
+			return FullB
+		end
+		local Left, Right = A[Key], B[Key]
+		if Left == Right then
+			return A.Id < B.Id
+		elseif not Left or not Right then
+			return Left ~= nil
+		end
+		if Descending then
+			return Left > Right
+		end
+		return Left < Right
+	end)
+	table.insert(Shown, 1, { Id = game.JobId, Own = true, Playing = 0, Max = 0, Ping = Own and Own.Ping })
+	List.Shown = Shown
+
+	local Count = #List.Servers
+	if Count > 0 then
+		List.Status.Text = Count .. (List.HasMore and "+" or "") .. " online"
+	else
+		List.Status.Text = List.Loading and "Loading" or List.Failed and "Could not load, trying again" or "No other servers"
+	end
+	List.Holder.CanvasSize = UDim2.fromOffset(0, #Shown * ServerRow)
+	List.Card.Root.Size = UDim2.fromOffset(ServerWidth, 100 + math.min(#Shown, ServerRows) * ServerRow)
+	self:_PaintServers()
+end
+
+function Library:_ServerRow(Index)
+	local List = self.ServerCard
+	local Row = List.Rows[Index]
+	if Row then
+		return Row
+	end
+	local Frame = Create("Frame", { Name = "Entry", Parent = List.Holder, Size = UDim2.new(1, 0, 0, ServerRow), BorderSizePixel = 0 })
+	Row = {
+		Frame = Frame,
+		Faces = {},
+		Edge = Line({ Name = "Edge", Parent = Frame, Size = UDim2.new(0, 2, 1, 0) }),
+		Rule = Line({ Name = "Rule", Parent = Frame, Position = UDim2.new(0, 10, 1, -1), Size = UDim2.new(1, -20, 0, 1) }),
+		Title = Text({ Name = "Title", Parent = Frame, Position = UDim2.fromOffset(12, 4), TextTruncate = Enum.TextTruncate.AtEnd }),
+		Detail = Text({ Name = "Detail", Parent = Frame, Position = UDim2.fromOffset(12, 18), Size = UDim2.new(1, -62, 0, 13), TextSize = 10 }),
+		More = Text({ Name = "More", Parent = Frame, AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -12, 0, 0), Size = UDim2.new(0, 24, 1, 0), TextSize = 10, TextXAlignment = Enum.TextXAlignment.Right }),
+		Join = Button({ Name = "Join", Parent = Frame, AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -12, 0, 0), Size = UDim2.new(0, 34, 1, 0), TextXAlignment = Enum.TextXAlignment.Right }),
+	}
+	for Spot = 1, ServerFaces do
+		Row.Faces[Spot] = self:_Face(Frame)
+	end
+	Frame.MouseEnter:Connect(function()
+		Row.Over = true
+		self:_PaintServers()
+	end)
+	Frame.MouseLeave:Connect(function()
+		Row.Over = false
+		self:_PaintServers()
+	end)
+	Row.Join.Activated:Connect(function()
+		local Server = Row.Server
+		if not Server or IsFull(Server) then
+			return
+		end
+		self:_Click()
+		if self:_ArmServer(Server.Id) then
+			self:_JoinServer(Server.Id)
+		end
+	end)
+	List.Rows[Index] = Row
+	return Row
+end
+
+function Library:_PaintServer(Row, Server)
+	local Theme, List = self.Theme, self.ServerCard
+	local People, Full = List.Friends[Server.Id], IsFull(Server)
+	local Playing, Max, Limit, Right = Server.Playing, Server.Max, ServerFriends, 56
+	if Server.Own then
+		People = {}
+		for Index, Player in ipairs(Players:GetPlayers()) do
+			People[Index] = { Id = Player.UserId, Name = Player.Name, DisplayName = Player.DisplayName }
+		end
+		Playing, Max, Limit = #People, Players.MaxPlayers, ServerFaces
+		Right = #People > Limit and 38 or 12
+	end
+
+	-- a server is named after who is in it, or its player count when nobody is known
+	local Count = Max > 0 and ("%d of %d players"):format(Playing, Max) or "Player count unknown"
+	local Title, Details = Count, {}
+	if Server.Own then
+		Title = "Your server"
+	elseif People then
+		Title = People[1].DisplayName .. (#People > 1 and " and " .. #People - 1 .. " more" or "")
+	end
+	if Title ~= Count then
+		Details[1] = Count
+	end
+	if Server.Ping then
+		Details[#Details + 1] = math.floor(Server.Ping + 0.5) .. " ms"
+	end
+	if Title == Count and Server.Fps then
+		Details[#Details + 1] = math.floor(Server.Fps + 0.5) .. " fps"
+	end
+
+	local Faces = People and math.min(#People, Limit) or 0
+	for Spot, Face in ipairs(Row.Faces) do
+		Face:Set(Spot <= Faces and People[Spot] or nil, Right + (Faces - Spot) * 23)
+	end
+	Row.Title.Size = UDim2.new(1, -(Right + Faces * 23 + 18), 0, 14)
+	Row.Title.Text = Title
+	Row.Title.TextColor3 = Full and Muted(Theme) or Theme.Font
+	Row.Detail.Text = table.concat(Details, ", ")
+	Row.Detail.TextColor3 = Muted(Theme)
+	Row.More.Visible = Server.Own == true and Playing > Faces
+	Row.More.Text = "+" .. Playing - Faces
+	Row.More.TextColor3 = Muted(Theme)
+
+	Row.Frame.BackgroundColor3 = Theme.Hover
+	Row.Frame.BackgroundTransparency = Row.Over and not Server.Own and 0.4 or 1
+	Row.Edge.Visible = Server.Own == true
+	Row.Edge.BackgroundColor3 = Theme.Accent
+	Row.Rule.BackgroundColor3 = Theme.Divider
+
+	local Armed = List.Armed == Server.Id
+	Row.Join.Visible = not Server.Own
+	Row.Join.Text = Full and "Full" or Armed and "Sure?" or "Join"
+	Row.Join.TextColor3 = Full and Muted(Theme) or (Armed or Row.Over) and Theme.Accent or Soft(Theme)
+end
+
+-- only the rows in view exist, they get reused while scrolling
+function Library:_PaintServers()
+	local List = self.ServerCard
+	if not List or self.Destroyed then
+		return
+	end
+	local First = math.max(math.floor(List.Holder.CanvasPosition.Y / ServerRow), 0)
+	for Index = 1, ServerRows + 1 do
+		local Server = List.Shown[First + Index]
+		if Server then
+			local Row = self:_ServerRow(Index)
+			Row.Server = Server
+			Row.Frame.Visible = true
+			Row.Frame.Position = UDim2.fromOffset(0, (First + Index - 1) * ServerRow)
+			self:_PaintServer(Row, Server)
+		elseif List.Rows[Index] then
+			List.Rows[Index].Server = nil
+			List.Rows[Index].Frame.Visible = false
+		end
+	end
+	for Name, Item in next, List.Buttons do
+		Item.Label.Text = List.Armed == Name and "Sure?" or Name
+	end
+end
+
+function Library:SetServerList(Visible)
+	Visible = Visible == true
+	self.Settings.ServerList = Visible
+	if Visible and not self.ServerCard then
+		self:_BuildServerList()
+	end
+	local List = self.ServerCard
+	if List and List.Enabled ~= Visible then
+		List.Enabled = Visible
+		List.LoadToken = nil
+		if Visible then
+			self:_LoadServers()
+		end
+		self:_ShowCard(List.Card, Visible)
+	end
+	self:_Sync()
+end
+
 local TargetHUD = {}
 TargetHUD.__index = TargetHUD
 
@@ -5543,6 +6028,452 @@ end
 
 -- The umbrella drops in, opens, and the box around it grows into the window.
 -- A click skips it. The stars are the "Shooting stars" weather, drawn above the backdrop.
+-- picture behind the sections or a character next to the window, saved and shared with the theme
+local PicturePlaces = { "Fill", "Left", "Right", "Outside left", "Outside right" }
+local PictureSides = { ["Outside left"] = -1, ["Outside right"] = 1 }
+
+function Library:_BuildPicture()
+	self.Picture = Image({ Name = "Picture", Parent = self.Canvas, Visible = false, ZIndex = -1 })
+	self:_Painter(function()
+		local Id = self.Style.PictureOn and self.Style.Picture or ""
+		if Id ~= self.PictureId then
+			self:_LoadPicture(Id)
+		end
+		self:_PlacePicture()
+	end)
+end
+
+function Library:_PlacePicture()
+	local Style, Picture = self.Style, self.Picture
+	local Place = Style.PictureFit
+	local Outside = PictureSides[Place]
+	self.PictureInside = self.PictureShown and not Outside
+	if Outside then
+		Picture.Parent = self.Body
+		Picture.ZIndex = 0
+	else
+		-- the canvas swaps its children into a plain frame, the backdrop is always in the right one
+		Picture.Parent = self.Backdrop and self.Backdrop.Parent or self.Canvas
+		Picture.ZIndex = -1
+	end
+
+	if Place == "Fill" then
+		Picture.ScaleType = Enum.ScaleType.Crop
+		Picture.SizeConstraint = Enum.SizeConstraint.RelativeXY
+		Picture.AnchorPoint, Picture.Position, Picture.Size = Vector2.zero, UDim2.new(), UDim2.fromScale(1, 1)
+	else
+		local Side = (Place == "Left" or Place == "Outside left") and 0 or 1
+		Picture.ScaleType = Enum.ScaleType.Fit
+		Picture.SizeConstraint = Enum.SizeConstraint.RelativeYY
+		Picture.AnchorPoint = Outside and self:_PictureAnchor(true) or Vector2.new(Side, 1)
+		Picture.Position = UDim2.fromScale(Side, 1)
+		-- a square box keeps the feet on the bottom edge for any tall picture
+		local Size = Style.PictureSize / 100
+		Picture.Size = Outside and UDim2.fromScale(Size, Size) or UDim2.fromScale(0.66, 0.92)
+	end
+	Picture.ImageTransparency = 1 - Style.PictureStrength / 100
+end
+
+-- the character is in the middle of its box, the anchor decides how far it stands from the window
+function Library:_PictureAnchor(Out)
+	local Offset = Out and 0.12 + self.Style.PictureShift / 200 or -0.35
+	return Vector2.new(0.5 - Offset * PictureSides[self.Style.PictureFit], 1)
+end
+
+-- a character outside slides out from behind the window when the menu opens
+function Library:_SlidePicture(Out)
+	local Picture = self.Picture
+	if not PictureSides[self.Style.PictureFit] or not self.PictureShown then
+		return
+	end
+	local Opacity = 1 - self.Style.PictureStrength / 100
+	if not self.Anim.Enabled then
+		Picture.AnchorPoint, Picture.ImageTransparency = self:_PictureAnchor(true), Opacity
+		return
+	end
+	if Out then
+		Picture.AnchorPoint, Picture.ImageTransparency = self:_PictureAnchor(false), 1
+		Tween(Picture, self:_Info(2.4, "Quint"), { AnchorPoint = self:_PictureAnchor(true), ImageTransparency = Opacity })
+	else
+		Tween(Picture, self:_Info(0.8, nil, "In"), { AnchorPoint = self:_PictureAnchor(false), ImageTransparency = 1 })
+	end
+end
+
+-- people copy decal ids from the website, the picture inside a decal has another id
+local function ResolvePicture(Id)
+	local Ok, Objects = pcall(function()
+		return game:GetObjects("rbxassetid://" .. Id)
+	end)
+	local Found = Ok and type(Objects) == "table" and Objects[1]
+	if Found then
+		local Texture = Found:IsA("Decal") and Found.Texture
+		Found:Destroy()
+		if Texture and Texture ~= "" then
+			return Texture
+		end
+	end
+	return "rbxassetid://" .. Id
+end
+
+function Library:_LoadPicture(Id)
+	local Picture = self.Picture
+	self.PictureId = Id
+	self.PictureShown = Id ~= ""
+	Picture.Visible = self.PictureShown
+	Picture.Image = ""
+	if Id == "" then
+		return
+	end
+	task.spawn(function()
+		local Loaded = false
+		for _, Source in ipairs({ ResolvePicture(Id), ("rbxthumb://type=Asset&id=%s&w=420&h=420"):format(Id) }) do
+			if self.Destroyed or self.PictureId ~= Id then
+				return
+			end
+			Picture.Image = Source
+			pcall(function()
+				ContentProvider:PreloadAsync({ Picture }, function(_, Status)
+					Loaded = Status == Enum.AssetFetchStatus.Success
+				end)
+			end)
+			if self.Destroyed or self.PictureId ~= Id then
+				return
+			end
+			if Loaded then
+				if self.Visible then
+					self:_SlidePicture(true)
+				end
+				return
+			end
+		end
+		if not self.Destroyed and self.PictureId == Id then
+			self.PictureShown = false
+			Picture.Visible = false
+			self:_RunPainters()
+			self:Notify({ Title = "Background image", Text = "Roblox could not load " .. Id .. ". Check the ID, or the image may not be approved.", Icon = "Warning" })
+		end
+	end)
+end
+
+-- moving background inside the menu
+local BackdropOrder = { "Off", "Stars", "Rain on glass" }
+local StarLayers = {
+	{ Count = 50, Size = 1, Shift = 6, Drift = 0.003, Fade = 0.1 },
+	{ Count = 34, Size = 2, Shift = 14, Drift = 0.006, Fade = 0 },
+	{ Count = 12, Size = 3, Shift = 26, Drift = 0.011, Fade = 0 },
+}
+local RainRunners, RainBeads = 30, 40
+local RunnerTail = NumberSequence.new(1, 0.1)
+
+function Library:_BuildBackdrop()
+	self.Backdrop = Create("Frame", {
+		Name = "Backdrop",
+		Parent = self.Canvas,
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		ClipsDescendants = true,
+		Visible = false,
+		ZIndex = 0,
+	})
+	self:_Connect(RunService.RenderStepped, function(Delta)
+		if not self.Window.Visible then
+			return
+		end
+		Delta = math.min(Delta, 0.1)
+		if self.Scene then
+			self.Scene(Delta)
+		end
+		self:_StepMusic(Delta)
+	end)
+end
+
+function Library:SetBackdrop(Kind)
+	if not table.find(BackdropOrder, Kind) then
+		Kind = "Off"
+	end
+	self.Settings.Backdrop = Kind
+	if self.BackdropKind ~= Kind then
+		self.BackdropKind = Kind
+		self.Scene = nil
+		self.Backdrop:ClearAllChildren()
+		if Kind == "Stars" then
+			self.Scene = self:_StarScene()
+		elseif Kind == "Rain on glass" then
+			self.Scene = self:_RainScene()
+		end
+		self.Backdrop.Visible = self.Scene ~= nil
+		-- sections turn into glass while something moves behind them
+		self:_RunPainters()
+	end
+	self:_Sync()
+end
+
+function Library:_Glass(Amount)
+	local Solid = self.Style.Transparency / 100
+	return (self.Scene or self.PictureInside) and math.max(Solid, Amount) or Solid
+end
+
+local function Dot(Parent, Size, Color)
+	return Create("Frame", {
+		Name = "Dot",
+		Parent = Parent,
+		Size = UDim2.fromOffset(Size, Size),
+		BackgroundColor3 = Color,
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+	}, Size > 1 and { Create("UICorner", { CornerRadius = UDim.new(1, 0) }) } or nil)
+end
+
+-- three layers that drift at their own speed and shift away from the mouse
+function Library:_StarScene()
+	local Random = math.random
+	local Stars, Layers = {}, {}
+	for Index, Spec in ipairs(StarLayers) do
+		local Layer = Create("Frame", { Name = "Stars", Parent = self.Backdrop, Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1 })
+		Layers[Index] = Layer
+		for Number = 1, Spec.Count do
+			Stars[#Stars + 1] = {
+				Object = Dot(Layer, Spec.Size, Grey(255)),
+				Spec = Spec,
+				Accent = Number % 4 == 0,
+				X = Random(),
+				Y = Random(),
+				Rate = 0.5 + Random() * 1.3,
+				Phase = Random() * math.pi * 2,
+			}
+		end
+	end
+	local Meteor = Line({ Name = "Meteor", Parent = self.Backdrop, AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(90, 1), Rotation = 28, BackgroundColor3 = Grey(255), Visible = false })
+	Create("UIGradient", { Parent = Meteor, Transparency = RunnerTail })
+	local Direction = Vector2.new(math.cos(math.rad(28)), math.sin(math.rad(28))) * 620
+	local Place, Wait = Vector2.zero, 2
+	local Look, Accent, Font = Vector2.zero, nil, nil
+
+	return function(Delta)
+		local Theme = self.Theme
+		local Recolor = Accent ~= Theme.Accent or Font ~= Theme.Font
+		Accent, Font = Theme.Accent, Theme.Font
+
+		local Window = self.Window
+		local Aim = (MousePoint() - Window.AbsolutePosition - Window.AbsoluteSize / 2) / Viewport()
+		Look = Look:Lerp(Vector2.new(math.clamp(Aim.X, -1, 1), math.clamp(Aim.Y, -1, 1)), 1 - math.exp(-5 * Delta))
+		for Index, Spec in ipairs(StarLayers) do
+			Layers[Index].Position = UDim2.fromOffset(-Look.X * Spec.Shift * 2, -Look.Y * Spec.Shift * 2)
+		end
+
+		local Clock = os.clock()
+		for _, Star in ipairs(Stars) do
+			Star.X -= Star.Spec.Drift * Delta
+			if Star.X < -0.05 then
+				Star.X, Star.Y = 1.05, Random()
+			end
+			local Object = Star.Object
+			Object.Position = UDim2.fromScale(Star.X, Star.Y)
+			Object.BackgroundTransparency = 1 - (1 - Star.Spec.Fade) * (0.6 + 0.4 * math.sin(Clock * Star.Rate + Star.Phase))
+			if Recolor then
+				Object.BackgroundColor3 = Star.Accent and Accent or Font
+			end
+		end
+
+		Wait -= Delta
+		if Wait > 0 then
+			return
+		end
+		local Width, Height = Window.Size.X.Offset, Window.Size.Y.Offset
+		if not Meteor.Visible then
+			Place = Vector2.new(Random() * Width * 0.7 - 60, -30)
+			Meteor.BackgroundColor3 = Font
+			Meteor.Visible = true
+		end
+		Place += Direction * Delta
+		Meteor.Position = UDim2.fromOffset(Place.X, Place.Y)
+		if Place.X > Width + 60 or Place.Y > Height + 40 then
+			Meteor.Visible = false
+			Wait = 3 + Random() * 5
+		end
+	end
+end
+
+-- beads sit on the glass, runners slide down in bursts and wipe the beads they touch
+function Library:_RainScene()
+	local Random = math.random
+	local Runners, Beads = {}, {}
+	local Tint
+	for Index = 1, RainBeads do
+		Beads[Index] = { Object = Dot(self.Backdrop, Random(1, 3), Grey(255)), Life = 0, Age = 0, X = 0, Y = 0 }
+	end
+	for Index = 1, RainRunners do
+		local Head = Dot(self.Backdrop, 4, Grey(255))
+		Head.AnchorPoint = Vector2.new(0.5, 0.5)
+		Head.Size = UDim2.fromOffset(3, 6)
+		Head.BackgroundTransparency = 0.05
+		local Trail = Line({ Name = "Trail", Parent = self.Backdrop, AnchorPoint = Vector2.new(0.5, 1), BackgroundColor3 = Grey(255), BackgroundTransparency = 0.25 })
+		Create("UIGradient", { Parent = Trail, Rotation = 90, Transparency = RunnerTail })
+		Runners[Index] = { Head = Head, Trail = Trail, X = Random() * self.Window.Size.X.Offset, Y = Random() * self.Window.Size.Y.Offset, Speed = 0, Goal = 0, Tail = 14 + Random() * 50, Wait = Random() * 2 }
+	end
+
+	return function(Delta)
+		local Width, Height = self.Window.Size.X.Offset, self.Window.Size.Y.Offset
+		local Color = self.Theme.Font:Lerp(self.Theme.Accent, 0.5)
+		if Color ~= Tint then
+			Tint = Color
+			for _, Object in ipairs(self.Backdrop:GetChildren()) do
+				Object.BackgroundColor3 = Color
+			end
+		end
+
+		for _, Runner in ipairs(Runners) do
+			Runner.Wait -= Delta
+			if Runner.Wait <= 0 then
+				-- stuck for a moment, then it lets go
+				local Moving = Runner.Goal > 0
+				Runner.Goal = Moving and 0 or 60 + Random() * 200
+				Runner.Wait = Moving and 0.3 + Random() * 1.6 or 0.3 + Random() * 0.9
+				Runner.Lean = (Random() - 0.5) * 0.12
+			end
+			Runner.Speed += (Runner.Goal - Runner.Speed) * (1 - math.exp(-5 * Delta))
+			Runner.Y += Runner.Speed * Delta
+			Runner.X += Runner.Speed * (Runner.Lean or 0) * Delta
+			if Runner.Y > Height + 110 then
+				Runner.X, Runner.Y, Runner.Tail = Random() * Width, -6, 14
+			end
+			-- the streak dries slower than the drop moves
+			Runner.Tail = math.clamp(Runner.Tail + (Runner.Speed * 0.9 - 26) * Delta, 14, 110)
+			Runner.Head.Position = UDim2.fromOffset(Runner.X, Runner.Y)
+			Runner.Trail.Position = UDim2.fromOffset(Runner.X, Runner.Y)
+			Runner.Trail.Size = UDim2.fromOffset(1, Runner.Tail)
+		end
+
+		for _, Bead in ipairs(Beads) do
+			Bead.Age += Delta
+			if Bead.Age >= Bead.Life then
+				Bead.Age, Bead.Life = 0, 3 + Random() * 7
+				Bead.X, Bead.Y = Random() * Width, Random() * Height
+				Bead.Object.Position = UDim2.fromOffset(Bead.X, Bead.Y)
+			end
+			for _, Runner in ipairs(Runners) do
+				if Runner.Speed > 10 and math.abs(Runner.X - Bead.X) < 5 and math.abs(Runner.Y - Bead.Y) < 6 then
+					Bead.Age = Bead.Life
+					break
+				end
+			end
+			local Left = Bead.Life - Bead.Age
+			Bead.Object.BackgroundTransparency = 1 - 0.4 * math.clamp(math.min(Bead.Age, Left) * 2, 0, 1)
+		end
+	end
+end
+
+-- the accent line grows bars that follow whatever music is playing
+local MusicBar, MusicGap, MusicHeight = 4, 3, 22
+local MusicPlaces = { "SoundService", "ReplicatedStorage", "Lighting", "Workspace" }
+
+function Library:_BuildMusicLine()
+	self.Music = { Bars = {}, Heights = {}, Level = 0, Peak = 200 }
+	self.Music.Holder = Create("Frame", {
+		Name = "Music",
+		Parent = self.Body,
+		AnchorPoint = Vector2.new(0, 1),
+		Size = UDim2.new(1, 0, 0, MusicHeight),
+		BackgroundTransparency = 1,
+		Visible = false,
+		ZIndex = 2,
+	})
+	self:_Painter(function()
+		for _, Bar in ipairs(self.Music.Bars) do
+			Bar.BackgroundColor3 = self.Theme.Accent
+		end
+	end)
+end
+
+-- a script with its own player passes the Sound here, nil goes back to the game's music
+function Library:SetMusic(Sound)
+	self.Music.Custom = typeof(Sound) == "Instance" and Sound:IsA("Sound") and Sound or nil
+	self.Music.Source = nil
+	self.Music.ScanAt = nil
+end
+
+-- the longest sound that is playing, short ones are effects
+function Library:_FindMusic()
+	local Music = self.Music
+	Music.Scanning = true
+	task.spawn(function()
+		local Best, Length = nil, 25
+		local Places = { LocalPlayer:FindFirstChildOfClass("PlayerGui") }
+		for _, Name in ipairs(MusicPlaces) do
+			Places[#Places + 1] = game:GetService(Name)
+		end
+		for _, Place in ipairs(Places) do
+			for Index, Object in ipairs(Place:GetDescendants()) do
+				if Index % 4000 == 0 then
+					task.wait()
+				end
+				if Object:IsA("Sound") and Object.IsPlaying and Object.Volume > 0 and Object.TimeLength > Length then
+					Best, Length = Object, Object.TimeLength
+				end
+			end
+			if Best then
+				break
+			end
+		end
+		Music.Source = Best
+		Music.ScanAt = os.clock() + 10
+		Music.Scanning = false
+	end)
+end
+
+function Library:_StepMusic(Delta)
+	local Music = self.Music
+	local Wanted = self.Settings.MusicLine and self.Visible
+	local Sound = Music.Custom or Music.Source
+	local Loud = 0
+	if Wanted then
+		if Sound and Sound.Parent and Sound.IsPlaying then
+			Loud = Sound.PlaybackLoudness
+		elseif not Music.Custom and not Music.Scanning and os.clock() >= (Music.ScanAt or 0) then
+			self:_FindMusic()
+		end
+	end
+	if Loud < 1 and Music.Level < 0.01 then
+		if Music.Holder.Visible then
+			Music.Holder.Visible = false
+		end
+		return
+	end
+
+	-- quiet songs move as much as loud ones
+	Music.Peak = math.max(Music.Peak * math.exp(-0.15 * Delta), Loud, 60)
+	local Target = math.min(Loud / Music.Peak, 1) ^ 1.6
+	Music.Level += (Target - Music.Level) * (1 - math.exp(-(Target > Music.Level and 30 or 9) * Delta))
+	Music.Holder.Visible = true
+
+	local Width = self.Window.Size.X.Offset
+	local Count = math.floor((Width + MusicGap) / (MusicBar + MusicGap))
+	local Bars, Heights = Music.Bars, Music.Heights
+	if Width ~= Music.Width then
+		Music.Width = Width
+		local Start = math.floor((Width - Count * (MusicBar + MusicGap) + MusicGap) / 2)
+		for Index = 1, math.max(Count, #Bars) do
+			if not Bars[Index] then
+				Bars[Index] = Line({ Name = "Bar", Parent = Music.Holder, AnchorPoint = Vector2.new(0, 1), BackgroundColor3 = self.Theme.Accent })
+				Create("UIGradient", { Parent = Bars[Index], Rotation = 90, Transparency = NumberSequence.new(0.65, 0) })
+				Heights[Index] = 0
+			end
+			Bars[Index].Visible = Index <= Count
+			Bars[Index].Position = UDim2.new(0, Start + (Index - 1) * (MusicBar + MusicGap), 1, 0)
+		end
+	end
+	local Clock = os.clock()
+	for Index = 1, Count do
+		local Side = math.abs(Index / Count - 0.5) * 2
+		local Wave = math.abs(math.noise(Index * 0.43, Clock * 2.6)) * 1.5 + math.abs(math.noise(Index * 0.11, Clock * 1.3, 7)) * 0.9
+		local Goal = Music.Level * math.min(0.18 + Wave, 1) * (1 - Side * 0.45) * MusicHeight
+		local Height = Heights[Index]
+		Height += (Goal - Height) * (1 - math.exp(-(Goal > Height and 28 or 11) * Delta))
+		Heights[Index] = Height
+		Bars[Index].Size = UDim2.fromOffset(MusicBar, math.floor(Height + 0.5))
+	end
+end
+
 function Library:_PlayIntro()
 	local Theme, Screen = self.Theme, Viewport()
 	local Pace = math.max(tonumber(self.Config.IntroDuration) or Defaults.IntroDuration, 0.6) / 2.4
@@ -6072,9 +7003,10 @@ function Library:_LoadSettings()
 	self.Settings.Height = math.max(self.Settings.Height, Layout.MinHeight)
 	self.Window.Size = UDim2.fromOffset(self.Settings.Width, self.Settings.Height)
 	self:SetWeather(self.Settings.Weather)
+	self:SetBackdrop(self.Settings.Backdrop)
 	self:_UpdateWatermark()
 	self:_RefreshKeybinds()
-	self:_Sync()
+	self:SetServerList(self.Settings.ServerList)
 
 	local Autoload = self:GetAutoload()
 	if Autoload then
@@ -6410,13 +7342,17 @@ function Library:_BuildInterfacePage(Page, Bind, Syncs)
 	local Sounds = Page:AddSection({ Title = "Sounds", Side = "Left" })
 	Bind(Sounds, "AddToggle", { Name = "Click sounds" }, Settings, "Sounds")
 	Bind(Sounds, "AddToggle", { Name = "Notification sounds" }, Settings, "NotifySounds")
+	Bind(Sounds, "AddToggle", { Name = "Top line follows music" }, Settings, "MusicLine")
 	Bind(Sounds, "AddSlider", { Name = "Volume", Min = 0, Max = 100, Suffix = "%" }, Settings, "Volume")
 	Bind(Sounds, "AddDropdown", { Name = "Click sound", Options = ClickOrder }, Settings, "ClickSound", function()
 		self:_Click()
 	end)
 
 	local Weather = Page:AddSection({ Title = "Weather", Side = "Left" })
-	Bind(Weather, "AddDropdown", { Name = "Effect behind the menu", Options = WeatherOrder }, Settings, "Weather", function(Value)
+	Bind(Weather, "AddDropdown", { Name = "Inside the menu", Options = BackdropOrder }, Settings, "Backdrop", function(Value)
+		self:SetBackdrop(Value)
+	end)
+	Bind(Weather, "AddDropdown", { Name = "Behind the menu", Options = WeatherOrder }, Settings, "Weather", function(Value)
 		self:SetWeather(Value)
 	end)
 	local WeatherColor = Weather:AddColorPicker({ Name = "Colour", Default = Settings.WeatherColor or self.Theme.Font, Flag = false, Callback = function(Color)
@@ -6426,6 +7362,14 @@ function Library:_BuildInterfacePage(Page, Bind, Syncs)
 	Syncs[#Syncs + 1] = function()
 		WeatherColor:Set(Settings.WeatherColor or self.Theme.Font, true)
 	end
+
+	local Servers = Page:AddSection({ Title = "Server list", Side = "Right" })
+	Bind(Servers, "AddToggle", { Name = "Show server list" }, Settings, "ServerList", function(Value)
+		self:SetServerList(Value)
+	end)
+	Bind(Servers, "AddToggle", { Name = "Hide full servers" }, Settings, "ServerHideFull", function()
+		self:_RefreshServers()
+	end)
 
 	local Toasts = Page:AddSection({ Title = "Notifications", Side = "Right" })
 	Bind(Toasts, "AddChoice", { Name = "Side", Options = { "Left", "Right" } }, Settings, "NotifySide", function()
@@ -6487,15 +7431,19 @@ function Library:_BuildThemePage(Page)
 	end
 
 	local Style = Page:AddSection({ Title = "Style", Side = "Left" })
-	local function StyleControl(Method, Options, Key)
+	local function StyleControl(Method, Options, Key, Into, OnChange)
 		Options.Flag = false
 		Options.Default = self.Style[Key]
 		Options.Callback = function(Value)
 			self.Style[Key] = Value
+			if OnChange then
+				OnChange(Value)
+			end
 			self:_RunPainters()
 			self:_QueueThemeSave()
 		end
-		return Style[Method](Style, Options)
+		Into = Into or Style
+		return Into[Method](Into, Options)
 	end
 	local Controls = {
 		Lines = StyleControl("AddToggle", { Name = "Background lines" }, "Lines"),
@@ -6549,12 +7497,35 @@ function Library:_BuildThemePage(Page)
 		{ Name = "Reset", Style = "Quiet", Callback = function()
 			self:Confirm({ Title = "Reset theme?", Text = "Your colours, font and style go back to the Umbrella theme.", Callback = function()
 				self.Style.Lines, self.Style.Strength, self.Style.Transparency = true, 5, 0
+				self.Style.PictureOn = true
+				self.Style.Picture, self.Style.PictureFit, self.Style.PictureStrength = DefaultPicture, "Outside right", 100
+				self.Style.PictureSize, self.Style.PictureShift = 100, 0
 				self:SetFont("Montserrat")
 				self:SetTheme("Umbrella")
 				self:_QueueThemeSave()
 			end })
 		end },
 	})
+
+	local Background = Page:AddSection({ Title = "Background image", Side = "Right" })
+	Controls.PictureOn = StyleControl("AddToggle", { Name = "Show background image" }, "PictureOn", Background)
+	Controls.Picture = Background:AddTextbox({ Name = "Roblox image ID", Placeholder = "Paste an ID or link, empty removes it", Default = self.Style.Picture, Flag = false, Callback = function(Value)
+		local Id = Value:match("%d%d%d%d+") or ""
+		Controls.Picture:Set(Id, true)
+		if Id ~= self.Style.Picture then
+			self.Style.Picture = Id
+			self:_RunPainters()
+			self:_QueueThemeSave()
+		end
+	end })
+	Controls.PictureFit = StyleControl("AddDropdown", { Name = "Place", Options = PicturePlaces }, "PictureFit", Background, function(Value)
+		-- a picture behind text has to be dimmer than one next to the window
+		self.Style.PictureStrength = PictureSides[Value] and 100 or 45
+		Controls.PictureStrength:Set(self.Style.PictureStrength, true)
+	end)
+	Controls.PictureStrength = StyleControl("AddSlider", { Name = "Visibility", Min = 5, Max = 100, Suffix = "%" }, "PictureStrength", Background)
+	Controls.PictureSize = StyleControl("AddSlider", { Name = "Character size", Min = 60, Max = 140, Suffix = "%" }, "PictureSize", Background)
+	Controls.PictureShift = StyleControl("AddSlider", { Name = "Distance from the menu", Min = -50, Max = 50 }, "PictureShift", Background)
 
 	if self.Config.ThemePreview ~= false then
 		local Preview = Page:AddSection({ Title = "Preview", Side = "Right" })
